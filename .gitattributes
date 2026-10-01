@@ -1,0 +1,4 @@
+* text=auto
+# バッチファイルはWindowsの改行(CRLF)でないと正しく動かないため固定
+*.bat text eol=crlf
+*.png binary

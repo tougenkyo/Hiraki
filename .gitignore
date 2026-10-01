@@ -1,0 +1,16 @@
+# 個人の設定（ウィンドウ位置・言語など）
+config.ini
+
+# 起動時に自動生成される翻訳ファイル
+translations/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store

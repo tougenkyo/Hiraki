@@ -43,6 +43,7 @@ class TranslationManager:
             "open_file_button": "画像ファイルを開く",
             "paste_button": "クリップボードから貼り付け",
             "scroll_zoom_label": "スクロールで拡大",
+            "rotation_label": "回転:",
             "main_view_label": "元画像",
             "axis_hint": "赤い線をドラッグ：対称軸を調整　右ドラッグ：表示位置を移動",
             "instruction_title": "ここに画像をドロップ",
@@ -76,6 +77,7 @@ class TranslationManager:
             "open_file_button": "Open Image File",
             "paste_button": "Paste from Clipboard",
             "scroll_zoom_label": "Scroll to zoom",
+            "rotation_label": "Rotate:",
             "main_view_label": "Original",
             "axis_hint": "Drag red line: adjust axis   Right-drag: pan",
             "instruction_title": "Drop an image here",
@@ -275,12 +277,36 @@ def copy_image_to_clipboard(image):
     finally:
         user32.CloseClipboard()
 
+def rotated_size(width, height, angle):
+    """回転後の画像全体が収まるサイズ"""
+    rad = math.radians(angle)
+    c, s = abs(math.cos(rad)), abs(math.sin(rad))
+    return (max(1, math.ceil(width * c + height * s - 1e-6)),
+            max(1, math.ceil(width * s + height * c - 1e-6)))
+
+def rotate_image(image, angle):
+    """画像を時計回りに回転（全体が収まるよう広げ、余白は白で埋める）"""
+    if angle % 360 == 0:
+        return image
+    width, height = image.size
+    out_width, out_height = rotated_size(width, height, angle)
+    rad = math.radians(angle)
+    # 90度単位で画素がずれないよう、計算誤差を丸める
+    c, s = round(math.cos(rad), 12), round(math.sin(rad), 12)
+    # 出力画像の座標→元画像の座標への変換（中心同士を対応させる）
+    coefficients = (c, s, width / 2 - c * out_width / 2 - s * out_height / 2,
+                    -s, c, height / 2 + s * out_width / 2 - c * out_height / 2)
+    return image.transform((out_width, out_height), Image.Transform.AFFINE, coefficients,
+                           Image.Resampling.BICUBIC, fillcolor='white')
+
 class ImageSymmetryApp:
     """画像対称化プレビューアプリメインクラス"""
 
     VIEW_KEYS = ('main', 'left', 'right')  # 上側の元画像と、下側の左右プレビュー
     ZOOM_LEVELS = (1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)  # 全体表示に対する倍率
     MAX_ZOOM = ZOOM_LEVELS[-1]
+    DRAFT_PIXELS = 1_500_000  # 回転の操作中に使う縮小画像の最大画素数
+    ROTATION_SETTLE_MS = 200  # 回転の操作が止まってから高画質で描き直すまでの時間
 
     def __init__(self):
         # 管理クラスの初期化
@@ -296,7 +322,11 @@ class ImageSymmetryApp:
         self.axis_ratio = 0.5  # 対称軸の相対位置（0.0～1.0）。リサイズ・拡大時もこれを保持する
         self.image_bounds = None  # 上側キャンバスで画像が表示されている範囲
         self.main_geometry = None  # 上側キャンバスの表示倍率・表示範囲
-        self.source_cache = {}  # 1/2ずつ縮小した元画像（縮小段数→画像）
+        self.image_size = None  # 回転後の画像サイズ（座標計算はすべてこのサイズが基準）
+        self.rotation = 0.0  # 回転角度（度、時計回りが正）
+        self.rotation_timer = None  # 回転の操作後に高画質で描き直す予約
+        self.reduced_cache = {}  # 1/2ずつ縮小した元画像（縮小段数→画像）
+        self.source_cache = {}  # 上の画像に回転を反映したもの（縮小段数→画像）
         self.photos = {}  # 表示中のPhotoImage（参照を保持しないと消える）
 
         # 表示状態（zoom: 全体表示に対する倍率、cx/cy: 表示中心の相対位置）
@@ -336,8 +366,8 @@ class ImageSymmetryApp:
         """元画像上の対称軸位置（相対位置から計算するので表示サイズに依存しない）"""
         if self.original_image is None:
             return None
-        original_axis = int(self.original_image.width * self.axis_ratio)
-        return max(1, min(self.original_image.width - 1, original_axis))
+        original_axis = int(self.image_size[0] * self.axis_ratio)
+        return max(1, min(self.image_size[0] - 1, original_axis))
 
     def create_ui(self):
         """UI要素を作成"""
@@ -450,6 +480,19 @@ class ImageSymmetryApp:
         widgets = {'title': title, 'combo': combo}
         if key == 'main':
             # 操作説明（控えめに表示）
+            widgets['rotation_label'] = ttk.Label(header)
+            widgets['rotation_label'].pack(side='left', padx=(12, 2))
+
+            # 入力は0.01度単位、▲▼は0.1度ずつ
+            self.rotation_spin = ttk.Spinbox(
+                header, from_=-180, to=180, increment=0.1, format='%.2f', width=8,
+                wrap=True, command=self.on_rotation_entered)
+            self.rotation_spin.set('0.00')
+            self.rotation_spin.pack(side='left')
+            self.rotation_spin.bind('<Return>', self.on_rotation_entered)
+            self.rotation_spin.bind('<FocusOut>', self.on_rotation_entered)
+            ttk.Label(header, text='°').pack(side='left', padx=(2, 0))
+
             widgets['hint'] = ttk.Label(header, foreground='#777777')
             widgets['hint'].pack(side='left', padx=(12, 2))
 
@@ -492,6 +535,9 @@ class ImageSymmetryApp:
 
         # マウスホイールで拡大縮小（「スクロールで拡大」がONの時）
         self.root.bind_all('<MouseWheel>', self.on_mouse_wheel)
+
+        # 画像をクリックしたら入力欄からフォーカスを外す（入力中の値を確定する）
+        self.root.bind_all('<ButtonPress>', self.on_any_button_press)
 
         # ウィンドウ閉じる
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -593,6 +639,7 @@ class ImageSymmetryApp:
         self.ui_elements['scroll_zoom_check'].config(text=tm.get_text('scroll_zoom_label'))
 
         self.zoom_widgets['main']['title'].config(text=tm.get_text('main_view_label'))
+        self.zoom_widgets['main']['rotation_label'].config(text=tm.get_text('rotation_label'))
         self.zoom_widgets['main']['hint'].config(text=tm.get_text('axis_hint'))
         for side in ('left', 'right'):
             self.zoom_widgets[side]['title'].config(text=tm.get_text(f'{side}_based_label'))
@@ -681,7 +728,12 @@ class ImageSymmetryApp:
         image.load()
 
         self.original_image = image
+        self.image_size = image.size
+        self.reduced_cache = {}
         self.source_cache = {}
+        self.rotation = 0.0
+        self.rotation_spin.set('0.00')
+        self.cancel_rotation_timer()
         self.axis_ratio = 0.5
         self.reset_views()
 
@@ -709,30 +761,38 @@ class ImageSymmetryApp:
         keys, self.pending_views = self.pending_views, set()
         if self.original_image is None:
             return
+        draft = self.rotation_timer is not None  # 回転の操作中は軽い画像で描画
         for key in self.VIEW_KEYS:
             if key in keys:
-                self.render_view(key)
+                self.render_view(key, draft=draft)
         self.update_zoom_controls()
 
     def schedule_preview_update(self):
         """下側のプレビューを更新"""
         self.schedule_render('left', 'right')
 
-    def get_scaled_source(self, scale):
-        """表示倍率に足りる解像度の縮小済み元画像を取得（1/2ずつの縮小画像をキャッシュ）"""
+    def get_scaled_source(self, scale, draft=False):
+        """表示倍率に足りる解像度の画像を取得。draftなら画素数を抑えて高速に描けるものを選ぶ"""
         orig = self.original_image
+        pixels = orig.width * orig.height
         level = 0
-        while scale * 2 ** (level + 1) <= 1 and min(orig.size) / 2 ** (level + 1) >= 8:
+        while ((scale * 2 ** (level + 1) <= 1 or (draft and pixels / 4 ** level > self.DRAFT_PIXELS))
+               and min(orig.size) / 2 ** (level + 1) >= 8):
             level += 1
-        if level == 0:
-            return orig
+        return self.get_source(level)
+
+    def get_source(self, level=0):
+        """回転を反映した画像を取得（level: 1/2縮小の段数。縮小画像も回転画像もキャッシュ）"""
         if level not in self.source_cache:
-            self.source_cache[level] = orig.reduce(2 ** level)
+            if level not in self.reduced_cache:
+                orig = self.original_image
+                self.reduced_cache[level] = orig.reduce(2 ** level) if level else orig
+            self.source_cache[level] = rotate_image(self.reduced_cache[level], self.rotation)
         return self.source_cache[level]
 
     def get_view_size(self, key):
         """表示対象画像（元画像またはフル解像度の対称画像）のサイズ"""
-        width, height = self.original_image.size
+        width, height = self.image_size
         if key == 'main':
             return width, height
         half = self.original_axis if key == 'left' else width - self.original_axis
@@ -779,7 +839,7 @@ class ImageSymmetryApp:
             total = width
             segments = [((0, width), False, 0)]
         else:
-            axis = max(1, min(width - 1, round(self.original_axis * width / self.original_image.width)))
+            axis = max(1, min(width - 1, round(self.original_axis * width / self.image_size[0])))
             half = axis if key == 'left' else width - axis
             total = 2 * half
             # 対称画像のx範囲を前半・後半に分け、(範囲, 反転するか, 元画像x座標への変換定数)
@@ -792,9 +852,6 @@ class ImageSymmetryApp:
         bx1, by1 = min(bx1, total), min(by1, height)
         bx0, by0 = min(bx0, bx1 - 1e-3), min(by0, by1 - 1e-3)
 
-        # 大きく拡大するときはドットがわかるようにNEAREST
-        if pixel_scale >= 2:
-            resample = Image.Resampling.NEAREST
         # 縮小フィルタは範囲外の近傍画素も参照するので、その分だけ余白を付けて切り出す
         support = {Image.Resampling.NEAREST: 0, Image.Resampling.BILINEAR: 1}.get(resample, 3)
         pad = math.ceil(support / min(pixel_scale, 1)) + 1 if support else 0
@@ -816,7 +873,7 @@ class ImageSymmetryApp:
         return region.resize(out_size, resample,
                              box=(bx0 - ix0, by0 - iy0, bx1 - ix0, by1 - iy0))
 
-    def render_view(self, key, fast=False):
+    def render_view(self, key, fast=False, draft=False):
         """指定の表示（上側/左右プレビュー）を現在の倍率・表示位置で描画"""
         canvas = self.canvases[key]
         geometry = self.get_view_geometry(key)
@@ -825,15 +882,18 @@ class ImageSymmetryApp:
         scale, box, out_size, (x, y) = geometry
 
         try:
-            source = self.get_scaled_source(scale)
-            kx = source.width / self.original_image.width
-            ky = source.height / self.original_image.height
+            source = self.get_scaled_source(scale, draft)
+            kx = source.width / self.image_size[0]
+            ky = source.height / self.image_size[1]
             box_in_source = (box[0] * kx, box[1] * ky, box[2] * kx, box[3] * ky)
             # 上側は画質優先（移動中のみ高速）、プレビューは速度優先
-            if key == 'main' and not fast:
+            if key == 'main' and not fast and not draft:
                 resample = Image.Resampling.LANCZOS
             else:
                 resample = Image.Resampling.BILINEAR
+            # 大きく拡大するときはドットがわかるようにNEAREST
+            if scale / ky >= 2 and not draft:
+                resample = Image.Resampling.NEAREST
             photo = ImageTk.PhotoImage(
                 self.render_region(key, source, box_in_source, out_size, scale / ky, resample))
             self.photos[key] = photo
@@ -877,7 +937,7 @@ class ImageSymmetryApp:
     def create_symmetric_image(self, axis_x, side, source=None):
         """対称画像を生成"""
         if source is None:
-            source = self.original_image
+            source = self.get_source()
         try:
             if side == 'left':
                 # 左側を基準とした対称画像
@@ -928,7 +988,7 @@ class ImageSymmetryApp:
             return
 
         scale, (x0, _, x1, _), _, (ox, _) = self.main_geometry
-        axis = self.axis_ratio * self.original_image.width
+        axis = self.axis_ratio * self.image_size[0]
         if not x0 <= axis <= x1:
             return  # 拡大中で軸が表示範囲外
         axis_x = ox + (axis - x0) * scale
@@ -966,7 +1026,7 @@ class ImageSymmetryApp:
         """上側キャンバスのx座標に対称軸を移動（表示中の範囲内に制限）"""
         scale, (x0, _, x1, _), _, (ox, _) = self.main_geometry
         axis = min(max(x0 + (canvas_x - ox) / scale, x0), x1)
-        ratio = axis / self.original_image.width
+        ratio = axis / self.image_size[0]
         if ratio != self.axis_ratio:
             self.axis_ratio = ratio
             self.draw_symmetry_axis()
@@ -990,6 +1050,66 @@ class ImageSymmetryApp:
     def on_axis_release(self, event):
         """対称軸ドラッグ終了"""
         self.is_dragging = False
+
+    # ------------------------------------------------------------------
+    # 回転
+    # ------------------------------------------------------------------
+
+    def on_rotation_entered(self, event=None):
+        """回転欄で入力された角度（0.01度単位）や▲▼の操作を反映"""
+        try:
+            angle = float(self.rotation_spin.get().strip().replace('°', ''))
+            if not math.isfinite(angle):
+                angle = self.rotation
+        except ValueError:
+            angle = self.rotation
+
+        if abs(angle) > 180:
+            angle = (angle + 180) % 360 - 180
+        angle = round(angle, 2) + 0.0  # -0.0を0.0にする
+
+        if self.original_image is None:
+            self.rotation_spin.set('0.00')
+            return
+        self.rotation_spin.set(f"{angle:.2f}")
+        if angle != self.rotation:
+            self.set_rotation(angle)
+
+    def set_rotation(self, angle):
+        """回転角度を設定（対称軸と表示中心は画像上の同じ位置を保つ）"""
+        old_width = self.image_size[0]
+        old_sizes = {key: self.get_view_size(key) for key in self.VIEW_KEYS}
+
+        self.rotation = angle
+        self.source_cache = {}
+        self.image_size = rotated_size(*self.original_image.size, angle)
+
+        # 回転は画像の中心が基準なので、中心からの距離を保つように相対位置を換算
+        ratio = 0.5 + (self.axis_ratio - 0.5) * old_width / self.image_size[0]
+        self.axis_ratio = min(max(ratio, 0.0), 1.0)
+        for key, (old_w, old_h) in old_sizes.items():
+            width, height = self.get_view_size(key)
+            view = self.views[key]
+            view['cx'] = 0.5 + (view['cx'] - 0.5) * old_w / width
+            view['cy'] = 0.5 + (view['cy'] - 0.5) * old_h / height
+
+        # 操作中は軽い画像で描画し、止まったら高画質で描き直す
+        self.cancel_rotation_timer()
+        self.rotation_timer = self.root.after(self.ROTATION_SETTLE_MS, self.on_rotation_settled)
+        self.schedule_render(*self.VIEW_KEYS)
+
+    def cancel_rotation_timer(self):
+        if self.rotation_timer is not None:
+            self.root.after_cancel(self.rotation_timer)
+            self.rotation_timer = None
+
+    def on_rotation_settled(self):
+        self.rotation_timer = None
+        self.schedule_render(*self.VIEW_KEYS)
+
+    def on_any_button_press(self, event):
+        if event.widget in self.canvases.values():
+            event.widget.focus_set()
 
     # ------------------------------------------------------------------
     # 拡大縮小・表示位置の移動

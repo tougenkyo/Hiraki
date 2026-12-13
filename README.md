@@ -8,6 +8,7 @@
 
 - 赤い線をドラッグするだけで、左右対称の画像を2パターン同時にプレビュー
 - 画像はドラッグ＆ドロップ、ファイル選択、クリップボードからの貼り付け（Ctrl+V）で読み込み
+- 傾いた画像は 0.01° 単位で回転してまっすぐに補正
 - 結果をフル解像度で保存（PNG / JPEG / BMP / TIFF / WebP）またはクリップボードにコピー
 - 元画像・プレビューそれぞれを拡大して細部を確認（最大 64 倍）
 - 日本語 / 英語の切り替え
@@ -46,6 +47,15 @@
 2. **対称軸を決める**：上の画像の **赤い線をドラッグ**（または画像をクリック）して、対称の中心にしたい位置に合わせます。
 3. **結果を確認する**：下の「左側基準」（左半分を反転）、「右側基準」（右半分を反転）に結果が表示されます。
 4. **保存・コピー**：それぞれの「保存」ボタンでファイルに保存、「クリップボードにコピー」ボタンで他のアプリに貼り付けられます。どちらも元画像と同じ解像度で出力されます。
+
+### 画像の回転
+
+上の枠のタイトル横にある「回転」欄で、元画像を回転できます（プラスが時計回り）。
+
+- **▲▼ボタン**（マウスホイール、キーボードの↑↓でも可）：0.1° ずつ変更
+- **直接入力**：0.01° 単位で入力して Enter（例：`1.23`、`-0.05`）。`0` で元の向きに戻ります
+
+回転すると画像全体が収まるように画像サイズが広がり、四隅の余白は白で埋められます。保存・コピーの結果にも回転が反映されます。別の画像を読み込むと回転は 0 に戻ります。
 
 ### 拡大・縮小と表示位置の移動
 
@@ -87,6 +97,10 @@ python hiraki.py
 
 macOS / Linux でも起動できる見込みですが、動作確認は Windows のみです。「クリップボードにコピー」は Windows でのみ使えます。
 
+## 更新履歴
+
+[CHANGELOG.md](CHANGELOG.md) をご覧ください。
+
 ## ライセンス
 
 [MIT License](LICENSE)
@@ -100,5 +114,7 @@ A small Windows desktop tool that mirrors an image around a vertical axis you dr
 - **Run:** install [Python 3.8+](https://www.python.org/downloads/) (check "Add python.exe to PATH"), download this repository as ZIP, extract it, and double-click `start.bat`. The first launch installs the dependencies automatically.
 - **Load:** drag & drop, "Open Image File", or paste with Ctrl+V.
 - **Use:** drag the red line to set the axis. Save (PNG/JPEG/BMP/TIFF/WebP) or copy the full-resolution result to the clipboard.
+- **Rotate:** use the "Rotate" box above the original image. The ▲▼ buttons change the angle by 0.1°, and you can type values in 0.01° steps (positive is clockwise). The image grows to fit, and the corners are filled with white.
 - **Zoom:** zoom box / ＋－ buttons / mouse wheel (when "Scroll to zoom" is checked). In the previews, click to zoom in, right-click to zoom out, and drag (left or middle button) to pan. In the original view, right-drag (or middle-drag) to pan.
 - Switch the UI language to English with the language box at the top right.
+- Changelog (Japanese): [CHANGELOG.md](CHANGELOG.md)

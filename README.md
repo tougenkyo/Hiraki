@@ -9,6 +9,7 @@
 - 赤い線をドラッグするだけで、左右対称の画像を2パターン同時にプレビュー
 - 画像はドラッグ＆ドロップ、ファイル選択、クリップボードからの貼り付け（Ctrl+V）で読み込み
 - 傾いた画像は 0.01° 単位で回転してまっすぐに補正
+- 範囲を指定して、その中だけを左右対称に（範囲の外は元のまま）。保存・コピーする範囲も指定可能
 - 結果をフル解像度で保存（PNG / JPEG / BMP / TIFF / WebP）またはクリップボードにコピー
 - 元画像・プレビューそれぞれを拡大して細部を確認（最大 64 倍）
 - 日本語 / 英語の切り替え
@@ -56,6 +57,19 @@
 - **直接入力**：0.01° 単位で入力して Enter（例：`1.23`、`-0.05`）。`0` で元の向きに戻ります
 
 回転すると画像全体が収まるように画像サイズが広がり、四隅の余白は白で埋められます。保存・コピーの結果にも回転が反映されます。別の画像を読み込むと回転は 0 に戻ります。
+
+### 範囲指定
+
+各枠のタイトル横にある「範囲指定」にチェックを入れてから画像の上をドラッグすると、範囲を指定できます。範囲を指定すると、チェックは自動で外れます。チェックを入れなくても、**Shift キーを押しながらドラッグ**すれば指定できます。
+
+| 枠 | 範囲指定の効果 |
+|---|---|
+| 上の枠（元画像）※青い枠 | **範囲の中だけ**を対称軸で反転コピーし、範囲の外は元の画像のまま残します。出力は元画像と同じサイズになります。 |
+| 下の枠（プレビュー）※オレンジの枠 | 「保存」「クリップボードにコピー」で**その範囲だけ**を出力します。 |
+
+- 「範囲解除」ボタンで範囲を取り消せます。指定の途中でやめるときは Esc キーを押します。
+- 下の枠の範囲は、対称軸からの位置で覚えています。対称軸を動かすと範囲も一緒に動きます。
+- 別の画像を読み込むと、範囲はすべて解除されます。
 
 ### 拡大・縮小と表示位置の移動
 
@@ -115,6 +129,7 @@ A small Windows desktop tool that mirrors an image around a vertical axis you dr
 - **Load:** drag & drop, "Open Image File", or paste with Ctrl+V.
 - **Use:** drag the red line to set the axis. Save (PNG/JPEG/BMP/TIFF/WebP) or copy the full-resolution result to the clipboard.
 - **Rotate:** use the "Rotate" box above the original image. The ▲▼ buttons change the angle by 0.1°, and you can type values in 0.01° steps (positive is clockwise). The image grows to fit, and the corners are filled with white.
+- **Areas:** check "Select area" (or hold Shift) and drag. In the original view, only the area is mirrored and the rest stays as it is. In a preview, Save and Copy output only the area. "Clear area" removes it.
 - **Zoom:** zoom box / ＋－ buttons / mouse wheel (when "Scroll to zoom" is checked). In the previews, click to zoom in, right-click to zoom out, and drag (left or middle button) to pan. In the original view, right-drag (or middle-drag) to pan.
 - Switch the UI language to English with the language box at the top right.
 - Changelog (Japanese): [CHANGELOG.md](CHANGELOG.md)

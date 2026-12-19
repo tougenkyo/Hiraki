@@ -46,6 +46,9 @@ class TranslationManager:
             "rotation_label": "回転:",
             "main_view_label": "元画像",
             "axis_hint": "赤い線をドラッグ：対称軸を調整　右ドラッグ：表示位置を移動",
+            "area_hint": "ドラッグ：範囲を指定　Esc：やめる",
+            "select_area": "範囲指定",
+            "clear_area": "範囲解除",
             "instruction_title": "ここに画像をドロップ",
             "instruction_text": "Ctrl+V でクリップボードの画像を貼り付け\n上の「画像ファイルを開く」ボタンからも選択できます",
             "left_based_label": "左側基準",
@@ -80,6 +83,9 @@ class TranslationManager:
             "rotation_label": "Rotate:",
             "main_view_label": "Original",
             "axis_hint": "Drag red line: adjust axis   Right-drag: pan",
+            "area_hint": "Drag: select area   Esc: cancel",
+            "select_area": "Select area",
+            "clear_area": "Clear area",
             "instruction_title": "Drop an image here",
             "instruction_text": "Press Ctrl+V to paste an image from the clipboard\nor use the \"Open Image File\" button above",
             "left_based_label": "Left-based",
@@ -329,6 +335,14 @@ class ImageSymmetryApp:
         self.source_cache = {}  # 上の画像に回転を反映したもの（縮小段数→画像）
         self.photos = {}  # 表示中のPhotoImage（参照を保持しないと消える）
 
+        # 範囲指定
+        # 上側: 対称にする範囲（回転後の画像座標 x0, y0, x1, y1）。外側は元のまま残す
+        self.region = None
+        # 下側: 保存・コピーする範囲（xは対称軸からの距離、yは画像座標）
+        self.output_regions = {'left': None, 'right': None}
+        self.selecting = None  # ドラッグ中の範囲指定
+        self.select_vars = {}  # 「範囲指定」ボタンのON/OFF
+
         # 表示状態（zoom: 全体表示に対する倍率、cx/cy: 表示中心の相対位置）
         self.reset_views()
 
@@ -477,7 +491,15 @@ class ImageSymmetryApp:
         zoom_in = ttk.Button(header, text='＋', width=3, command=lambda: self.step_zoom(key, 1))
         zoom_in.pack(side='left', padx=(2, 0))
 
-        widgets = {'title': title, 'combo': combo}
+        # 範囲指定（ONの間は左ドラッグで範囲を描く）と解除
+        self.select_vars[key] = tk.BooleanVar(value=False)
+        select = ttk.Checkbutton(header, variable=self.select_vars[key],
+                                 command=lambda: self.on_select_mode(key))
+        select.pack(side='left', padx=(12, 0))
+        clear = ttk.Button(header, state='disabled', command=lambda: self.clear_area(key))
+        clear.pack(side='left', padx=(2, 0))
+
+        widgets = {'title': title, 'combo': combo, 'select': select, 'clear': clear}
         if key == 'main':
             # 操作説明（控えめに表示）
             widgets['rotation_label'] = ttk.Label(header)
@@ -524,8 +546,8 @@ class ImageSymmetryApp:
         # プレビュー：クリックで拡大、右クリックで縮小、左（中）ドラッグで表示位置移動
         for side in ('left', 'right'):
             canvas = self.canvases[side]
-            canvas.bind('<ButtonPress-1>', lambda e, s=side: self.start_pan(s, e))
-            canvas.bind('<B1-Motion>', lambda e, s=side: self.do_pan(s, e))
+            canvas.bind('<ButtonPress-1>', lambda e, s=side: self.on_preview_press(s, e))
+            canvas.bind('<B1-Motion>', lambda e, s=side: self.on_preview_drag(s, e))
             canvas.bind('<ButtonRelease-1>', lambda e, s=side: self.on_preview_release(s, e))
             canvas.bind('<ButtonPress-2>', lambda e, s=side: self.start_pan(s, e))
             canvas.bind('<B2-Motion>', lambda e, s=side: self.do_pan(s, e))
@@ -538,6 +560,9 @@ class ImageSymmetryApp:
 
         # 画像をクリックしたら入力欄からフォーカスを外す（入力中の値を確定する）
         self.root.bind_all('<ButtonPress>', self.on_any_button_press)
+
+        # Escで範囲指定をやめる
+        self.root.bind('<Escape>', self.cancel_select)
 
         # ウィンドウ閉じる
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -640,7 +665,10 @@ class ImageSymmetryApp:
 
         self.zoom_widgets['main']['title'].config(text=tm.get_text('main_view_label'))
         self.zoom_widgets['main']['rotation_label'].config(text=tm.get_text('rotation_label'))
-        self.zoom_widgets['main']['hint'].config(text=tm.get_text('axis_hint'))
+        self.update_hint()
+        for key in self.VIEW_KEYS:
+            self.zoom_widgets[key]['select'].config(text=tm.get_text('select_area'))
+            self.zoom_widgets[key]['clear'].config(text=tm.get_text('clear_area'))
         for side in ('left', 'right'):
             self.zoom_widgets[side]['title'].config(text=tm.get_text(f'{side}_based_label'))
             self.ui_elements[f'{side}_save_btn'].config(text=tm.get_text('save_button'))
@@ -736,10 +764,15 @@ class ImageSymmetryApp:
         self.cancel_rotation_timer()
         self.axis_ratio = 0.5
         self.reset_views()
+        self.region = None
+        self.output_regions = {'left': None, 'right': None}
+        self.selecting = None
+        for var in self.select_vars.values():
+            var.set(False)
+        self.update_area_controls()
 
         for canvas in self.canvases.values():
             canvas.delete("all")
-        self.main_canvas.config(cursor='sb_h_double_arrow')
         self.schedule_render(*self.VIEW_KEYS)
 
     def show_error(self, key, error):
@@ -793,8 +826,8 @@ class ImageSymmetryApp:
     def get_view_size(self, key):
         """表示対象画像（元画像またはフル解像度の対称画像）のサイズ"""
         width, height = self.image_size
-        if key == 'main':
-            return width, height
+        if key == 'main' or self.get_region() is not None:
+            return width, height  # 範囲だけ対称にするときは元画像と同じサイズ
         half = self.original_axis if key == 'left' else width - self.original_axis
         return half * 2, height
 
@@ -832,21 +865,51 @@ class ImageSymmetryApp:
         x1 = float(size) if end < canvas_size else min(float(size), start + end / scale)
         return x0, max(x1, x0 + 1e-3), end - offset, offset
 
+    def view_segments(self, key, source):
+        """表示対象画像を元画像（source）から組み立てる手順。
+        (表示対象画像の幅, [(x範囲, y範囲, 元画像x座標への変換定数, 反転するか), ...]) を返す。
+        反転しない部分は x + 定数、反転する部分は 定数 - x が元画像のx座標。後のものほど上に貼る"""
+        width, height = source.size
+        rows = (0, height)
+        if key == 'main':
+            return width, [((0, width), rows, 0, False)]
+
+        axis = max(1, min(width - 1, round(self.original_axis * width / self.image_size[0])))
+        region = self.get_region(width, height)
+        if region is not None:
+            # 範囲内だけ対称軸で反転コピーし、範囲外は元のまま
+            rx0, ry0, rx1, ry1 = region
+            if key == 'left':
+                m0, m1 = max(rx0, axis), min(rx1, 2 * axis)
+            else:
+                m0, m1 = max(rx0, 2 * axis - width), min(rx1, axis)
+            return width, [((0, width), rows, 0, False), ((m0, m1), (ry0, ry1), 2 * axis - 1, True)]
+
+        half = axis if key == 'left' else width - axis
+        total = 2 * half
+        if key == 'left':
+            return total, [((0, half), rows, 0, False), ((half, total), rows, total - 1, True)]
+        return total, [((0, half), rows, axis + half - 1, True), ((half, total), rows, axis - half, False)]
+
+    def compose_view(self, key, source, box):
+        """表示対象画像（元画像・対称画像）の整数範囲 box を元画像（source）から組み立てる"""
+        ix0, iy0, ix1, iy1 = box
+        image = Image.new('RGB', (ix1 - ix0, iy1 - iy0), color='white')
+        for (s0, s1), (r0, r1), c, mirrored in self.view_segments(key, source)[1]:
+            a, b = max(ix0, s0), min(ix1, s1)
+            ya, yb = max(iy0, r0), min(iy1, r1)
+            if a >= b or ya >= yb:
+                continue
+            if mirrored:
+                part = ImageOps.mirror(source.crop((c - b + 1, ya, c - a + 1, yb)))
+            else:
+                part = source.crop((a + c, ya, b + c, yb))
+            image.paste(part, (a - ix0, ya - iy0))
+        return image
+
     def render_region(self, key, source, box, out_size, pixel_scale, resample):
         """表示範囲だけを元画像から直接組み立てて描画サイズに変換（対称画像は反転して貼り合わせ）"""
-        width, height = source.size
-        if key == 'main':
-            total = width
-            segments = [((0, width), False, 0)]
-        else:
-            axis = max(1, min(width - 1, round(self.original_axis * width / self.image_size[0])))
-            half = axis if key == 'left' else width - axis
-            total = 2 * half
-            # 対称画像のx範囲を前半・後半に分け、(範囲, 反転するか, 元画像x座標への変換定数)
-            if key == 'left':
-                segments = [((0, half), False, 0), ((half, total), True, total - 1)]
-            else:
-                segments = [((0, half), True, axis + half - 1), ((half, total), False, axis - half)]
+        total, height = self.view_segments(key, source)[0], source.height
 
         bx0, by0, bx1, by1 = box
         bx1, by1 = min(bx1, total), min(by1, height)
@@ -859,17 +922,7 @@ class ImageSymmetryApp:
         ix1 = max(ix0 + 1, min(total, math.ceil(bx1) + pad))
         iy1 = max(iy0 + 1, min(height, math.ceil(by1) + pad))
 
-        region = Image.new('RGB', (ix1 - ix0, iy1 - iy0), color='white')
-        for (seg0, seg1), mirrored, c in segments:
-            a, b = max(ix0, seg0), min(ix1, seg1)
-            if a >= b:
-                continue
-            if mirrored:
-                part = ImageOps.mirror(source.crop((c - b + 1, iy0, c - a + 1, iy1)))
-            else:
-                part = source.crop((a + c, iy0, b + c, iy1))
-            region.paste(part, (a - ix0, 0))
-
+        region = self.compose_view(key, source, (ix0, iy0, ix1, iy1))
         return region.resize(out_size, resample,
                              box=(bx0 - ix0, by0 - iy0, bx1 - ix0, by1 - iy0))
 
@@ -910,9 +963,10 @@ class ImageSymmetryApp:
             if key == 'main':
                 self.main_geometry = geometry
                 self.image_bounds = (x, y, x + out_size[0], y + out_size[1])
+            self.draw_area(key, geometry)
+            if key == 'main':
                 self.draw_symmetry_axis()
-            else:
-                canvas.config(cursor='fleur')
+            self.update_cursor(key)
 
         except Exception as e:
             print(f"Error displaying view: {e}")
@@ -926,56 +980,13 @@ class ImageSymmetryApp:
                 font=(UI_FONT, 10)
             )
 
-    def update_previews(self):
-        """プレビュー画像をすぐに更新"""
-        if self.original_image is None:
-            return
-        self.render_view('left')
-        self.render_view('right')
-        self.update_zoom_controls()
-
-    def create_symmetric_image(self, axis_x, side, source=None):
-        """対称画像を生成"""
-        if source is None:
-            source = self.get_source()
-        try:
-            if side == 'left':
-                # 左側を基準とした対称画像
-                if axis_x <= 0:
-                    # 軸が左端の場合、最小限の幅を確保
-                    axis_x = 1
-
-                left_part = source.crop((0, 0, axis_x, source.height))
-                right_part = ImageOps.mirror(left_part)
-
-                # 新しい画像を作成
-                new_width = axis_x * 2
-                symmetric_image = Image.new('RGB', (new_width, source.height), color='white')
-                symmetric_image.paste(left_part, (0, 0))
-                symmetric_image.paste(right_part, (axis_x, 0))
-
-            else:  # 'right'
-                # 右側を基準とした対称画像
-                if axis_x >= source.width:
-                    # 軸が右端の場合、最小限の幅を確保
-                    axis_x = source.width - 1
-
-                right_part = source.crop((axis_x, 0, source.width, source.height))
-                left_part = ImageOps.mirror(right_part)
-
-                # 新しい画像を作成
-                right_width = source.width - axis_x
-                new_width = right_width * 2
-                symmetric_image = Image.new('RGB', (new_width, source.height), color='white')
-                symmetric_image.paste(left_part, (0, 0))
-                symmetric_image.paste(right_part, (right_width, 0))
-
-            return symmetric_image
-
-        except Exception as e:
-            print(f"Error creating symmetric image: {e}")
-            # エラーが発生した場合は元画像を返す
-            return source.copy()
+    def create_symmetric_image(self, side):
+        """保存・コピー用のフル解像度の対称画像（下側の範囲指定があればその範囲だけ）"""
+        source = self.get_source()
+        width = self.view_segments(side, source)[0]
+        box = self.get_output_box(side) or (0, 0, width, source.height)
+        x0, y0, x1, y1 = (round(v) for v in box)
+        return self.compose_view(side, source, (x0, y0, max(x1, x0 + 1), max(y1, y0 + 1)))
 
     # ------------------------------------------------------------------
     # 対称軸（上側）
@@ -1036,6 +1047,9 @@ class ImageSymmetryApp:
         """上側キャンバスのクリック：画像内なら対称軸を移動してドラッグ開始"""
         if self.original_image is None or self.main_geometry is None:
             return
+        if self.wants_select('main', event):
+            self.start_select('main', event)
+            return
         if not self.is_point_in_image(event.x, event.y):
             return
 
@@ -1044,12 +1058,16 @@ class ImageSymmetryApp:
 
     def on_axis_drag(self, event):
         """対称軸ドラッグ処理"""
-        if self.is_dragging:
+        if self.selecting is not None:
+            self.update_select(event)
+        elif self.is_dragging:
             self.move_axis_to(event.x)
 
     def on_axis_release(self, event):
         """対称軸ドラッグ終了"""
         self.is_dragging = False
+        if self.selecting is not None:
+            self.finish_select(event)
 
     # ------------------------------------------------------------------
     # 回転
@@ -1080,9 +1098,21 @@ class ImageSymmetryApp:
         old_width = self.image_size[0]
         old_sizes = {key: self.get_view_size(key) for key in self.VIEW_KEYS}
 
+        old_size = self.image_size
         self.rotation = angle
         self.source_cache = {}
         self.image_size = rotated_size(*self.original_image.size, angle)
+
+        # 範囲も画像の中心からの位置を保つ（下側の範囲のxは対称軸からの距離なのでyだけ）
+        dx = (self.image_size[0] - old_size[0]) / 2
+        dy = (self.image_size[1] - old_size[1]) / 2
+        if self.region is not None:
+            x0, y0, x1, y1 = self.region
+            self.region = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+        for side, area in self.output_regions.items():
+            if area is not None:
+                x0, y0, x1, y1 = area
+                self.output_regions[side] = (x0, y0 + dy, x1, y1 + dy)
 
         # 回転は画像の中心が基準なので、中心からの距離を保つように相対位置を換算
         ratio = 0.5 + (self.axis_ratio - 0.5) * old_width / self.image_size[0]
@@ -1221,13 +1251,30 @@ class ImageSymmetryApp:
     def end_pan(self, key, event):
         """ドラッグ終了。ドラッグ情報を返す"""
         pan, self.pan = self.pan, None
-        if pan is not None and pan['moved'] and key == 'main':
-            self.main_canvas.config(cursor='sb_h_double_arrow')
-            self.schedule_render('main')  # 移動中は高速描画だったので高画質で描き直す
+        if pan is not None and pan['moved']:
+            self.update_cursor(key)
+            if key == 'main':
+                self.schedule_render('main')  # 移動中は高速描画だったので高画質で描き直す
         return pan
+
+    def on_preview_press(self, side, event):
+        """プレビューの左ボタン押下：範囲指定中なら範囲を描き始め、それ以外は表示位置の移動"""
+        if self.wants_select(side, event):
+            self.start_select(side, event)
+        else:
+            self.start_pan(side, event)
+
+    def on_preview_drag(self, side, event):
+        if self.selecting is not None:
+            self.update_select(event)
+        else:
+            self.do_pan(side, event)
 
     def on_preview_release(self, side, event):
         """プレビューのクリック（ドラッグなし）ならクリック位置を中心に拡大"""
+        if self.selecting is not None:
+            self.finish_select(event)
+            return
         pan = self.end_pan(side, event)
         if pan is None or pan['moved'] or self.original_image is None:
             return
@@ -1244,6 +1291,186 @@ class ImageSymmetryApp:
         self.set_zoom(side, view['zoom'] * 2)
 
     # ------------------------------------------------------------------
+    # 範囲指定
+    # ------------------------------------------------------------------
+
+    def get_region(self, width=None, height=None):
+        """上側の範囲（対称にする範囲）を、幅width・高さheightの画像上の整数座標で返す。
+        省略時は回転後の画像サイズ。範囲がなければNone"""
+        if self.region is None:
+            return None
+        full_w, full_h = self.image_size
+        width = full_w if width is None else width
+        height = full_h if height is None else height
+        x0, y0, x1, y1 = self.region
+        kx, ky = width / full_w, height / full_h
+        x0, x1 = (min(max(round(v * kx), 0), width) for v in (x0, x1))
+        y0, y1 = (min(max(round(v * ky), 0), height) for v in (y0, y1))
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            return None
+        return x0, y0, x1, y1
+
+    def axis_in_view(self, key):
+        """表示対象画像（フル解像度）上の対称軸のx座標"""
+        if key == 'main' or self.get_region() is not None:
+            return self.original_axis
+        return self.get_view_size(key)[0] / 2
+
+    def get_output_box(self, side):
+        """下側の範囲（保存・コピーする範囲）を表示対象画像上の座標で返す。なければNone"""
+        area = self.output_regions[side]
+        if area is None:
+            return None
+        width, height = self.get_view_size(side)
+        axis = self.axis_in_view(side)
+        x0, x1 = (min(max(v + axis, 0), width) for v in (area[0], area[2]))
+        y0, y1 = (min(max(v, 0), height) for v in (area[1], area[3]))
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            return None
+        return x0, y0, x1, y1
+
+    def get_area_box(self, key):
+        """表示中の範囲（ドラッグ中ならその範囲）を表示対象画像上の座標で返す"""
+        sel = self.selecting
+        if sel is not None and sel['key'] == key:
+            return self.get_area_box_of(sel)
+        if key == 'main':
+            return self.get_region()
+        return self.get_output_box(key)
+
+    def draw_area(self, key, geometry):
+        """範囲の枠を描画（上側は青、下側はオレンジの破線）"""
+        canvas = self.canvases[key]
+        canvas.delete("area")
+        box = self.get_area_box(key)
+        if box is None or geometry is None:
+            return
+        scale, (vx0, vy0, _, _), _, (ox, oy) = geometry
+        x0, y0 = ox + (box[0] - vx0) * scale, oy + (box[1] - vy0) * scale
+        x1, y1 = ox + (box[2] - vx0) * scale, oy + (box[3] - vy0) * scale
+        color = '#1565d8' if key == 'main' else '#e67e00'
+        canvas.create_rectangle(x0, y0, x1, y1, outline='white', width=3, tags="area")
+        canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=2, dash=(6, 4), tags="area")
+
+    def wants_select(self, key, event):
+        """左ボタン押下で範囲を描くか（「範囲指定」がON、またはShiftを押しながら）"""
+        if self.original_image is None:
+            return False
+        return self.select_vars[key].get() or bool(event.state & 0x0001)
+
+    def event_to_view(self, key, event):
+        """キャンバス座標を表示対象画像上の座標に変換（画像の範囲内に制限）"""
+        geometry = self.get_view_geometry(key)
+        if geometry is None:
+            return None
+        scale, (vx0, vy0, _, _), _, (ox, oy) = geometry
+        width, height = self.get_view_size(key)
+        x = min(max(vx0 + (event.x - ox) / scale, 0), width)
+        y = min(max(vy0 + (event.y - oy) / scale, 0), height)
+        return x, y
+
+    def start_select(self, key, event):
+        point = self.event_to_view(key, event)
+        if point is None:
+            return
+        self.selecting = {'key': key, 'start': point, 'end': point}
+        self.draw_area(key, self.get_view_geometry(key))
+
+    def update_select(self, event):
+        sel = self.selecting
+        point = self.event_to_view(sel['key'], event)
+        if point is not None:
+            sel['end'] = point
+        self.draw_area(sel['key'], self.get_view_geometry(sel['key']))
+        if sel['key'] == 'main':
+            self.main_canvas.tag_raise("symmetry_axis")
+
+    def finish_select(self, event):
+        """範囲を確定（ほとんど動かしていなければ何もしない）"""
+        self.update_select(event)
+        sel, self.selecting = self.selecting, None
+        key = sel['key']
+        x0, y0, x1, y1 = self.get_area_box_of(sel)
+        geometry = self.get_view_geometry(key)
+        if geometry is None or min(x1 - x0, y1 - y0) * geometry[0] < 4:
+            self.draw_area(key, geometry)  # 元の範囲の表示に戻す
+            return
+
+        if key == 'main':
+            self.region = (x0, y0, x1, y1)
+            # 下側の画像の大きさが変わるので表示を全体表示に戻す
+            for side in ('left', 'right'):
+                self.views[side] = {'zoom': 1.0, 'cx': 0.5, 'cy': 0.5}
+            self.schedule_render(*self.VIEW_KEYS)
+        else:
+            axis = self.axis_in_view(key)
+            self.output_regions[key] = (x0 - axis, y0, x1 - axis, y1)
+            self.schedule_render(key)
+        self.select_vars[key].set(False)
+        self.update_area_controls()
+
+    @staticmethod
+    def get_area_box_of(sel):
+        (ax, ay), (bx, by) = sel['start'], sel['end']
+        return min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
+
+    def clear_area(self, key):
+        """範囲を解除"""
+        if key == 'main':
+            if self.region is None:
+                return
+            self.region = None
+            for side in ('left', 'right'):
+                self.views[side] = {'zoom': 1.0, 'cx': 0.5, 'cy': 0.5}
+            self.schedule_render(*self.VIEW_KEYS)
+        else:
+            self.output_regions[key] = None
+            self.schedule_render(key)
+        self.update_area_controls()
+
+    def on_select_mode(self, key):
+        """「範囲指定」ボタンのON/OFF"""
+        if self.original_image is None:
+            self.select_vars[key].set(False)
+        self.update_area_controls()
+
+    def cancel_select(self, event=None):
+        """Esc：ドラッグ中の範囲指定と「範囲指定」ボタンのONをやめる"""
+        sel, self.selecting = self.selecting, None
+        for var in self.select_vars.values():
+            var.set(False)
+        if sel is not None:
+            self.draw_area(sel['key'], self.get_view_geometry(sel['key']))
+        self.update_area_controls()
+
+    def update_area_controls(self):
+        """「範囲解除」ボタンの有効/無効、カーソル、操作説明を現在の状態に合わせる"""
+        has_area = {'main': self.region is not None,
+                    'left': self.output_regions['left'] is not None,
+                    'right': self.output_regions['right'] is not None}
+        for key in self.VIEW_KEYS:
+            self.zoom_widgets[key]['clear'].config(state='normal' if has_area[key] else 'disabled')
+            self.update_cursor(key)
+        self.update_hint()
+
+    def update_cursor(self, key):
+        canvas = self.canvases[key]
+        if self.original_image is None:
+            cursor = ''
+        elif self.select_vars[key].get():
+            cursor = 'crosshair'
+        elif self.pan is not None and self.pan['key'] == key and self.pan['moved']:
+            cursor = 'fleur'
+        else:
+            cursor = 'sb_h_double_arrow' if key == 'main' else 'fleur'
+        if canvas.cget('cursor') != cursor:
+            canvas.config(cursor=cursor)
+
+    def update_hint(self):
+        hint = 'area_hint' if self.select_vars['main'].get() else 'axis_hint'
+        self.zoom_widgets['main']['hint'].config(text=self.translation_manager.get_text(hint))
+
+    # ------------------------------------------------------------------
     # 保存・コピー
     # ------------------------------------------------------------------
 
@@ -1253,7 +1480,7 @@ class ImageSymmetryApp:
             tm = self.translation_manager
             messagebox.showwarning(tm.get_text('warning_title'), tm.get_text('no_image_text'))
             return None
-        return self.create_symmetric_image(self.original_axis, side)
+        return self.create_symmetric_image(side)
 
     def copy_to_clipboard(self, side):
         """対称画像をクリップボードにコピー"""
